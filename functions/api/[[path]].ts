@@ -1676,16 +1676,41 @@ app.post("/quiz/questions", async (c) => {
   );
 });
 
-app.post("/quiz/answers", async (c) => {
-  const body = await jsonBody(
-    c.req.raw,
-    z.object({
-      questionId: z.string().min(1),
-      selectedIndex: z.number().int().min(0).max(3),
-      elapsedMs: z.number().int().min(0).max(3600000),
-      idempotencyKey: z.string().uuid(),
-    }),
-  );
+const answerInputSchema = z.object({
+  questionId: z.string().min(1),
+  selectedIndex: z.number().int().min(0).max(3),
+  elapsedMs: z.number().int().min(0).max(3600000),
+  idempotencyKey: z.string().uuid(),
+});
+
+type AnswerInput = z.infer<typeof answerInputSchema>;
+
+/**
+ * 判别字段用 `ok` 而不是 `status`：`status` 在两个分支里都是字面量联合，
+ * 逐个 `===` 排除后 TS 只收窄那个成员内的 status，整个成员仍留在联合里，
+ * 后面的 `result.savedAt` 就取不到（实测会报 Property does not exist）。
+ */
+type SaveAnswerResult =
+  | {
+      ok: true;
+      status: "saved" | "replay";
+      attemptId: string;
+      correct: boolean;
+      answerIndex: number;
+      explanation: string;
+      savedAt: string;
+      runId: string | null;
+    }
+  | { ok: false; status: "missing" | "expired" | "already" };
+
+/**
+ * 单条作答落库（幂等）。单题提交与整局批量提交共用同一份逻辑——
+ * 批量只是把 10 次 HTTP 往返收成 1 次，逐条的语义（重放、已提交、过期）必须完全一致。
+ */
+async function saveAnswer(
+  c: { env: Bindings; get(key: string): string },
+  body: AnswerInput,
+): Promise<SaveAnswerResult> {
   const [previous, question] = await Promise.all([
     c.env.DB.prepare(
       "SELECT a.id AS attemptId,a.correct,q.answer_index AS answerIndex,q.explanation,a.created_at AS savedAt,q.run_id AS runId FROM quiz_attempts a JOIN generated_questions q ON q.id=a.question_id WHERE a.user_id=? AND a.idempotency_key=?",
@@ -1699,33 +1724,27 @@ app.post("/quiz/answers", async (c) => {
       .first<{ answerIndex: number; explanation: string; expiresAt: string; runId: string | null; topicId: string; difficulty: RunDifficulty }>(),
   ]);
   if (previous) {
-    // 重放：同一次作答（客户端重试 / 双发）只算一条记录，但局次判定要重新算，
-    // 否则「第 10 题响应丢失 + 重试」会卡在答题页拿不到成绩
-    const run = await runSummaryOf(
-      c,
-      c.get("userId"),
-      (previous.runId as string | null) ?? null,
-    );
-    return c.json(
-      ok({
-        attemptId: previous.attemptId,
-        correct: Boolean(previous.correct),
-        answerIndex: previous.answerIndex,
-        explanation: previous.explanation,
-        savedAt: previous.savedAt,
-        run,
-      }),
-    );
+    // 重放：同一次作答（客户端重试 / 双发）只算一条记录，绝不再插一条
+    return {
+      ok: true,
+      status: "replay",
+      attemptId: String(previous.attemptId),
+      correct: Boolean(previous.correct),
+      answerIndex: Number(previous.answerIndex),
+      explanation: String(previous.explanation),
+      savedAt: String(previous.savedAt),
+      runId: (previous.runId as string | null) ?? null,
+    };
   }
-  if (!question) return c.json(fail("NOT_FOUND", "题目不存在或无权访问"), 404);
+  if (!question) return { ok: false, status: "missing" };
   if (new Date(question.expiresAt).getTime() < Date.now())
-    return c.json(fail("QUESTION_EXPIRED", "题目已过期"), 410);
+    return { ok: false, status: "expired" };
   const existing = await c.env.DB.prepare(
     "SELECT id FROM quiz_attempts WHERE user_id=? AND question_id=?",
   )
     .bind(c.get("userId"), body.questionId)
     .first();
-  if (existing) return c.json(fail("ALREADY_ANSWERED", "该题已提交"), 409);
+  if (existing) return { ok: false, status: "already" };
   const attemptId = uuid("att");
   const correct = body.selectedIndex === question.answerIndex;
   const savedAt = iso();
@@ -1744,16 +1763,78 @@ app.post("/quiz/answers", async (c) => {
       question.runId,
     )
     .run();
+  return {
+    ok: true,
+    status: "saved",
+    attemptId,
+    correct,
+    answerIndex: question.answerIndex,
+    explanation: question.explanation,
+    savedAt,
+    runId: question.runId,
+  };
+}
+
+app.post("/quiz/answers", async (c) => {
+  const body = await jsonBody(
+    c.req.raw,
+    z.object({
+      questionId: z.string().min(1).optional(),
+      selectedIndex: z.number().int().min(0).max(3).optional(),
+      elapsedMs: z.number().int().min(0).max(3600000).optional(),
+      idempotencyKey: z.string().uuid().optional(),
+      /**
+       * 整局一次提交。
+       *
+       * 原来是 10 条作答各发一次 POST（跨境 0.7s/次，串行≈7s，弱网更久），
+       * 用户结算后要盯着关卡卡片上的「0 星」等这么久才回显。
+       * 10 条压成 1 次后回显只差一个往返，答题中途也不再产生 10 次后台请求。
+       */
+      answers: z.array(answerInputSchema).min(1).max(RUN_LENGTH).optional(),
+    }),
+  );
+
+  if (body.answers) {
+    const outcomes: Array<{ questionId: string; status: SaveAnswerResult["status"] }> = [];
+    let runId: string | null = null;
+    let saved = 0;
+    for (const input of body.answers) {
+      const result = await saveAnswer(c, input);
+      outcomes.push({ questionId: input.questionId, status: result.status });
+      if (result.status === "saved") saved += 1;
+      if ("runId" in result && result.runId) runId = result.runId;
+    }
+    // 局次成绩只算一次，不必每条作答都跑一遍聚合
+    return c.json(
+      ok({
+        saved,
+        total: body.answers.length,
+        outcomes,
+        run: await runSummaryOf(c, c.get("userId"), runId),
+      }),
+    );
+  }
+
+  const single = answerInputSchema.safeParse(body);
+  if (!single.success)
+    return c.json(fail("INVALID_ANSWER", "作答参数不完整"), 400);
+  const result = await saveAnswer(c, single.data);
+  if (!result.ok) {
+    if (result.status === "missing")
+      return c.json(fail("NOT_FOUND", "题目不存在或无权访问"), 404);
+    if (result.status === "expired")
+      return c.json(fail("QUESTION_EXPIRED", "题目已过期"), 410);
+    return c.json(fail("ALREADY_ANSWERED", "该题已提交"), 409);
+  }
   // 局次完成时回传通关判定（该难度局正确率与总用时均达标）
-  const run = await runSummaryOf(c, c.get("userId"), question.runId);
   return c.json(
     ok({
-      attemptId,
-      correct,
-      answerIndex: question.answerIndex,
-      explanation: question.explanation,
-      savedAt,
-      run,
+      attemptId: result.attemptId,
+      correct: result.correct,
+      answerIndex: result.answerIndex,
+      explanation: result.explanation,
+      savedAt: result.savedAt,
+      run: await runSummaryOf(c, c.get("userId"), result.runId),
     }),
   );
 });

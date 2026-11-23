@@ -35,8 +35,10 @@ import {
   enqueueAnswer,
   pendingAnswers,
   type AnswerResult,
+  type PendingAnswer,
 } from "../api/answerQueue";
 import { RUN_LENGTH, summarizeRun, type RunSummary } from "../quiz/rules";
+import { mergeRunIntoProgress } from "../quiz/progressMerge";
 import { openKnowledgeDoc } from "../lib/doc-link";
 import { perQuestionBudgetSeconds } from "../generator/catalog";
 import type { MaterialSpec } from "../generator/types";
@@ -176,6 +178,33 @@ export function QuizPage() {
         .catch(() => undefined);
     }, 4000);
   }, [loadProgress]);
+
+  /**
+   * 整局一次提交：10 条作答压成 1 次跨境往返。
+   *
+   * 原来是「答一题发一次」，串行 10 次 ≈ 7s（弱网更久）。结算后关卡卡片要等这些
+   * 请求全部落库才回显星级，用户看到的就是「打完三星、回地图还是 0 星，刷新才出现」。
+   * 现在结算只需要一个往返；失败时整局进本地队列，下次进页面 / 网络恢复时补传。
+   */
+  const submitRun = useCallback(
+    async (answers: PendingAnswer[]) => {
+      if (answers.length === 0) return;
+      try {
+        // 服务端按每条的 idempotencyKey 去重：网络重试 / 重放都不会多记一条
+        await api("/quiz/answers", {
+          method: "POST",
+          idempotent: true,
+          body: JSON.stringify({ answers }),
+        });
+        // 服务端已收齐（含解锁状态）：以它为准覆盖本地的乐观值
+        await loadProgress().catch(() => undefined);
+      } catch {
+        // 本地成绩已经显示，这里只负责把作答补记上去
+        for (const answer of answers) enqueueAnswer(answer);
+      }
+    },
+    [loadProgress],
+  );
 
   /**
    * 进入页面先把上次没传成功的作答补传一遍：答题改为本地判分后，
@@ -483,33 +512,51 @@ export function QuizPage() {
     submittingRef.current = false;
 
     /**
-     * ② 后台上报：只记账，不阻塞答题。
-     * 网络抖动时进 localStorage 队列，下次进页面 / 网络恢复时自动补传；
-     * 用户不会再看到「提交失败」，统计最多延迟一会儿。
+     * ② 答满一局：本地直接结算（星级用前后端共用的同一份规则算），
+     * 并把这一局的成绩先并进关卡进度——服务端回包要一个往返，等它会让用户
+     * 以为「打完了但没记上」，非得刷新一次才看到星级。
      */
-    if (typeof current.answerIndex === "number") {
-      enqueueAnswer({ questionId, selectedIndex, elapsedMs, idempotencyKey });
-    }
-
-    /** ③ 答满一局：本地直接结算（星级用前后端共用的同一份规则算） */
     if (nextItems.length >= (current.runLength || RUN_LENGTH)) {
       const correct = nextItems.filter((item) => item.grade.correct).length;
       const durationMs = nextItems.reduce(
         (sum, item) => sum + (item.elapsedMs ?? 0),
         0,
       );
-      setSummary(
-        summarizeRun({
+      const runSummary = summarizeRun({
+        topicId: current.topicId,
+        difficulty: current.difficulty,
+        total: nextItems.length,
+        correct,
+        durationMs,
+      });
+      setSummary(runSummary);
+      setScreen("result");
+      const key = `${current.topicId}:${current.difficulty}`;
+      setProgress((prev) => {
+        const next = new Map(prev ?? []);
+        const old = next.get(key);
+        next.set(key, {
           topicId: current.topicId,
           difficulty: current.difficulty,
-          total: nextItems.length,
-          correct,
-          durationMs,
-        }),
+          unlocked: old?.unlocked ?? true,
+          ...mergeRunIntoProgress(old, runSummary),
+        });
+        return next;
+      });
+      /**
+       * ③ 整局一次提交：1 次往返把 10 条作答记上去。
+       * 失败不弹错——本地成绩已经显示，作答会进 localStorage 队列稍后补传。
+       */
+      void submitRun(
+        nextItems.map((item) => ({
+          questionId: item.q.questionId,
+          selectedIndex: item.selectedIndex,
+          elapsedMs: item.elapsedMs ?? 0,
+          // 每题一个幂等键：网络重试 / 重放都只记一条
+          idempotencyKey:
+            idempotencyKeys.current.get(item.q.questionId) ?? crypto.randomUUID(),
+        })),
       );
-      setScreen("result");
-      // 队列清完再刷新进度，否则刚答的题还没落库，星级会显示成 0
-      void syncProgressWhenSettled();
     }
   };
 

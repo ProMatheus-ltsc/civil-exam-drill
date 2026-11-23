@@ -199,13 +199,18 @@ updatedAt: 2026-09-02
 1. **一局一次取全**：`POST /api/quiz/questions` 带 `count=RUN_LENGTH` 时返回本局全部题目，并**随题下发
    `answerIndex` / `explanation`** 供客户端本地判分；多条 INSERT 走一次 D1 `batch`。同一 `runId` 重放
    原样返回已生成的题，不会多生成一批。文档小练仍走单题模式（不带 `count`）。
-2. **本地判分 + 后台上报**：答题过程不依赖网络；作答先进 `localStorage` 队列
-   （`src/api/answerQueue.ts`）串行上报——网络失败保留、业务错（该题已提交 / 已过期）丢弃，
+2. **本地判分 + 整局一次提交**：答题过程不依赖网络；一局打完只发**一次**
+   `POST /api/quiz/answers`（`{ answers: [...] }`，1 次往返），服务端按每条的
+   `idempotencyKey` 去重，并只跑一次局次聚合。这一发失败时，整局作答进 `localStorage` 队列
+   （`src/api/answerQueue.ts`）串行补传——网络失败保留、业务错（该题已提交 / 已过期）丢弃，
    进入页面或触发 `online` 时补传。**出队只能按这一条删**（重新读队列再过滤），
    不能把读到的快照整份写回：用户连答时下一条会在这条请求在途时入队，写回旧快照会把它抹掉
    （症状是「答完 10 题、刷新后只剩 9 题、星级归零」，因为 `runStars` 要求 `total≥10`）。
    一局结束 / 返回关卡地图前走 `drainAnswers()`（跨轮重试到队列清空）再拉 `/quiz/progress`。
-3. **结算不等服务端**：星级规则抽到 `src/quiz/rules.ts`，前后端共用同一份实现，前端先算先显示。
+3. **结算与回显都是本地先算**：星级规则抽到 `src/quiz/rules.ts`，前后端共用同一份实现；
+   结算页立刻出成绩，关卡卡片上的星级 / 题数用 `src/quiz/progressMerge.ts` 先把这一局并进去
+   （口径与服务端 `loadQuizStatus` 一致），服务端回包后再覆盖——否则用户要等一个跨境往返
+   才看到星级，观感就是「打完了没记上，刷新才出现」。
 4. **请求层**（`src/api/client.ts`）：12s 超时、幂等请求指数退避 + 抖动重试、4xx 不重试，
    `Load failed` / 网关 HTML 错误页统一换成能看懂的中文。
 5. **避免旧版本滞留**：`public/sw.js` 的 `CACHE` 升版本，导航请求用 `cache: 'reload'` 绕过 HTTP 缓存；

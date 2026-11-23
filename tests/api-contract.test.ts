@@ -1481,6 +1481,52 @@ describe("API contract guards", () => {
     ).toHaveLength(1);
   });
 
+  it("整局一次提交：10 条作答压成 1 次请求，重放不会多记一条", async () => {
+    const db = new FakeDb();
+    db.runAgg = {
+      total: 10,
+      correct: 10,
+      durationMs: 5000,
+      topicId: "addition",
+      difficulty: "hard",
+    };
+    const answers = Array.from({ length: 10 }, (_, index) => ({
+      questionId: `q_batch_${index}`,
+      selectedIndex: 1,
+      elapsedMs: 800,
+      idempotencyKey: crypto.randomUUID(),
+    }));
+    const send = async () => {
+      const response = await app.request(
+        "/api/quiz/answers",
+        {
+          method: "POST",
+          headers: { ...auth, "content-type": "application/json" },
+          body: JSON.stringify({ answers }),
+        },
+        { ...env, DB: db },
+      );
+      expect(response.status).toBe(200);
+      return (await response.json()).data;
+    };
+
+    const first = await send();
+    expect(first.saved).toBe(10);
+    expect(first.total).toBe(10);
+    // 一局只跑一次局次聚合，不必每条作答都算
+    expect(first.run).toMatchObject({ finished: true, stars: 3, total: 10 });
+    expect(
+      db.writes.filter((sql) => sql.startsWith("INSERT INTO quiz_attempts")),
+    ).toHaveLength(10);
+
+    // 响应在网络上丢了、客户端原样重放：每条都按 idempotencyKey 命中已存记录
+    const second = await send();
+    expect(second.saved).toBe(0);
+    expect(
+      db.writes.filter((sql) => sql.startsWith("INSERT INTO quiz_attempts")),
+    ).toHaveLength(10);
+  });
+
   it("aggregates a personal profile summary", async () => {
     const response = await app.request(
       "/api/profile/summary",

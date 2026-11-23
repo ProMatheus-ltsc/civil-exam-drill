@@ -230,6 +230,18 @@ const passedRuns = () => {
   }
   return starsByKey
 }
+/** 各（模块 × 难度）的累计作答统计：进度卡片上的「N 题 · X%」用它 */
+const statsOf = () => {
+  const map = new Map()
+  for (const run of quizState.runs.values()) {
+    const key = `${run.topicId}|${run.difficulty}`
+    const acc = map.get(key) ?? { total: 0, correct: 0 }
+    acc.total += run.answered.length
+    acc.correct += run.answered.filter((a) => a.correct).length
+    map.set(key, acc)
+  }
+  return map
+}
 const topicUnlocked = (starsByKey, topicId) => {
   const topic = topicOfId(topicId)
   if (!topic) return false
@@ -617,18 +629,23 @@ const server = http.createServer(async (req, res) => {
   // GET /api/quiz/progress：按（模块 × 难度局）返回；解锁看前置模块高难度局
   if (pathname === '/api/quiz/progress' && req.method === 'GET') {
     const starsByKey = passedRuns()
+    const stats = statsOf()
     const data = CATALOG.flatMap((topic) => {
       const unlocked = topicUnlocked(starsByKey, topic.id)
-      return DIFFS.map((difficulty) => ({
-        topicId: topic.id,
-        difficulty,
-        unlocked,
-        stars: starsByKey.get(`${topic.id}|${difficulty}`) ?? 0,
-        total: 0,
-        accuracy: 0,
-        averageMs: 0,
-        lastRunAt: null,
-      }))
+      return DIFFS.map((difficulty) => {
+        const stat = stats.get(`${topic.id}|${difficulty}`)
+        return {
+          topicId: topic.id,
+          difficulty,
+          unlocked,
+          stars: starsByKey.get(`${topic.id}|${difficulty}`) ?? 0,
+          // 「N 题 · X%」是累计口径（与线上 loadQuizStatus 一致）
+          total: stat?.total ?? 0,
+          accuracy: stat && stat.total ? stat.correct / stat.total : 0,
+          averageMs: 0,
+          lastRunAt: null,
+        }
+      })
     })
     res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({ success: true, data, error: null }))
@@ -800,56 +817,91 @@ const server = http.createServer(async (req, res) => {
     if (delay) await delay()
     const body = await readBody(req)
     try {
-      const { questionId, selectedIndex, elapsedMs } = JSON.parse(body)
-      const question = quizState.questions.get(questionId)
-      if (!question) {
+      /**
+       * 单条作答落库（与线上 saveAnswer 同形）：写错题本 + 推进局次进度。
+       * 线上支持「整局一次提交」（{answers:[...]}）——mock 必须同形，
+       * 否则本地页面的结算会拿到 400，成绩永远回显不了。
+       */
+      const record = ({ questionId, selectedIndex, elapsedMs }) => {
+        const question = quizState.questions.get(questionId)
+        if (!question) return { status: 'missing' }
+        const correct = selectedIndex === question.answerIndex
+        if (!correct) {
+          const existing = mistakeState.items.get(questionId)
+          if (existing) {
+            existing.wrongCount += 1
+            existing.mastered = false
+            existing.reviewStage = 0
+            existing.nextReviewAt = new Date().toISOString()
+          } else {
+            mistakeState.items.set(questionId, {
+              questionId,
+              topicId: question.topicId,
+              difficulty: question.difficulty,
+              stem: question.stem,
+              options: question.options,
+              material: question.material ?? null,
+              answerIndex: question.answerIndex,
+              explanation: question.explanation,
+              mastered: false,
+              wrongCount: 1,
+              causeTag: null,
+              reviewStage: 0,
+              nextReviewAt: new Date().toISOString(),
+              lastReviewedAt: null,
+            })
+          }
+        }
+        let run = null
+        if (question.runId && quizState.runs.has(question.runId)) {
+          const runData = quizState.runs.get(question.runId)
+          // 重放不计：同一条作答重复上报只推进一次局次进度
+          if (!runData.answered.some((item) => item.questionId === questionId)) {
+            runData.answered.push({ questionId, correct, durationMs: elapsedMs })
+          }
+          if (runData.answered.length >= RUN_LENGTH) {
+            const ok = runData.answered.filter((a) => a.correct).length
+            const durationMs = runData.answered.reduce((s, a) => s + a.durationMs, 0)
+            const accuracy = ok / runData.answered.length
+            const passed = accuracy >= 0.8 && durationMs <= 600000
+            run = { finished: true, total: runData.answered.length, correct: ok, accuracy, durationMs, passed, stars: passed ? (accuracy >= 1 ? 3 : accuracy >= 0.9 ? 2 : 1) : 0 }
+          }
+        }
+        return {
+          status: 'saved',
+          correct,
+          answerIndex: question.answerIndex,
+          explanation: question.explanation,
+          savedAt: new Date().toISOString(),
+          run,
+        }
+      }
+
+      const parsed = JSON.parse(body)
+      if (Array.isArray(parsed.answers)) {
+        const outcomes = []
+        let saved = 0
+        let run = null
+        for (const input of parsed.answers) {
+          const result = record(input)
+          outcomes.push({ questionId: input.questionId, status: result.status })
+          if (result.status === 'saved') saved += 1
+          if (result.run) run = result.run
+        }
+        sendJson(res, 200, { success: true, data: { saved, total: parsed.answers.length, outcomes, run }, error: null })
+        return
+      }
+
+      const result = record(parsed)
+      if (result.status === 'missing') {
         res.writeHead(404, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ success: false, data: null, error: { code: 'NOT_FOUND', message: '题目不存在' } }))
         return
       }
-      const correct = selectedIndex === question.answerIndex
-      if (!correct) {
-        const existing = mistakeState.items.get(questionId)
-        if (existing) {
-          existing.wrongCount += 1
-          existing.mastered = false
-          existing.reviewStage = 0
-          existing.nextReviewAt = new Date().toISOString()
-        } else {
-          mistakeState.items.set(questionId, {
-            questionId,
-            topicId: question.topicId,
-            difficulty: question.difficulty,
-            stem: question.stem,
-            options: question.options,
-            material: question.material ?? null,
-            answerIndex: question.answerIndex,
-            explanation: question.explanation,
-            mastered: false,
-            wrongCount: 1,
-            causeTag: null,
-            reviewStage: 0,
-            nextReviewAt: new Date().toISOString(),
-            lastReviewedAt: null,
-          })
-        }
-      }
-      let run = null
-      if (question.runId && quizState.runs.has(question.runId)) {
-        const runData = quizState.runs.get(question.runId)
-        runData.answered.push({ correct, durationMs: elapsedMs })
-        if (runData.answered.length >= RUN_LENGTH) {
-          const ok = runData.answered.filter((a) => a.correct).length
-          const durationMs = runData.answered.reduce((s, a) => s + a.durationMs, 0)
-          const accuracy = ok / runData.answered.length
-          const passed = accuracy >= 0.8 && durationMs <= 600000
-          run = { finished: true, total: runData.answered.length, correct: ok, accuracy, durationMs, passed, stars: passed ? (accuracy >= 1 ? 3 : accuracy >= 0.9 ? 2 : 1) : 0 }
-        }
-      }
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({
         success: true,
-        data: { correct, answerIndex: question.answerIndex, explanation: question.explanation, savedAt: new Date().toISOString(), run },
+        data: { correct: result.correct, answerIndex: result.answerIndex, explanation: result.explanation, savedAt: result.savedAt, run: result.run },
         error: null,
       }))
     } catch (e) {
