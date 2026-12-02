@@ -21,6 +21,7 @@ import { api } from "../api/client";
 import { knowledgeDocHref, openKnowledgeDoc } from "../lib/doc-link";
 import { topics } from "../generator";
 import { DocPractice } from "../components/DocPractice";
+import { DocumentQuizPanel } from "../components/DocumentQuizPanel";
 import { EssayTraining } from "./EssayTrainingPage";
 import { useAsync } from "../hooks/useAsync";
 import { isReviewDue } from "../essay/queue";
@@ -758,8 +759,10 @@ export function EssayPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const tabParam = searchParams.get("tab");
   const tab =
-    tabParam === "cards" || tabParam === "knowledge" ? tabParam : "training";
-  const setTab = (next: "knowledge" | "cards" | "training") => {
+    tabParam === "cards" || tabParam === "knowledge" || tabParam === "document"
+      ? tabParam
+      : "training";
+  const setTab = (next: "knowledge" | "cards" | "training" | "document") => {
     setSearchParams(next === "training" ? {} : { tab: next }, { replace: true });
   };
   return (
@@ -778,6 +781,12 @@ export function EssayPage() {
           申论知识
         </button>
         <button
+          className={tab === "document" ? "active" : ""}
+          onClick={() => setTab("document")}
+        >
+          公文专项
+        </button>
+        <button
           className={tab === "cards" ? "active" : ""}
           onClick={() => setTab("cards")}
         >
@@ -790,6 +799,11 @@ export function EssayPage() {
         <EssayTraining onDoc={openKnowledgeDoc} />
       )}
       {tab === "knowledge" && <KnowledgePage essay />}
+      {tab === "document" && (
+        <section className="panel">
+          <DocumentQuizPanel onDoc={openKnowledgeDoc} />
+        </section>
+      )}
       {tab === "cards" && (
         <section className="panel">
           <p className="eyebrow">按记忆计划复习</p>
