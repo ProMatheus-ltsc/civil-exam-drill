@@ -58,6 +58,7 @@ import {
 import { essayQuizIssue, essayQuizOf, gradeEssayQuiz } from "../../src/essay/bank";
 import { essayStars } from "../../src/essay/rules";
 import { MISTAKE_CAUSE_IDS } from "../../src/mistakes";
+import { essayDocumentRoutes } from "./essay-document";
 import type { D1WithBatchLike, D1PreparedStatementLike } from "@shared/core/server/d1";
 
 /**
@@ -2974,5 +2975,8 @@ app.get("/schulte/results", async (c) => {
     ok({ items: rows.results, personalBestMs, trend, nextCursor: null }),
   );
 });
+
+// 公文格式与内容 · 多选专项（申论写作部分）：挂在认证中间件之后，和其余接口同一套鉴权
+app.route("/essay/document", essayDocumentRoutes);
 
 export const onRequest = handle(app);

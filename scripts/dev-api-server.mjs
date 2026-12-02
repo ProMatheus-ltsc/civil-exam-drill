@@ -163,6 +163,23 @@ const mistakesUrl = new URL('../src/mistakes.ts', import.meta.url).href
 const { MISTAKE_CAUSE_IDS } = await import(mistakesUrl)
 /** levelId -> { checked: number[], quiz: [{id,key}], notes: string, stars: number } */
 const essayTrainingState = new Map()
+// 公文格式与内容 · 多选专项：题库与判分同样取自 src/essay/document.ts（单一事实源）
+const essayDocumentUrl = new URL('../src/essay/document.ts', import.meta.url).href
+const {
+  DOCUMENT_MASTERY_STAGE,
+  buildDocumentQuestions,
+  documentAnswerIssue,
+  gradeDocumentQuestions,
+  isDocumentChoiceCorrect,
+} = await import(essayDocumentUrl)
+/** 本地的公文多选状态：局 / 题面快照 / 作答 / 重做（与线上四张表同形，只是放在内存里） */
+const essayDocumentState = {
+  rounds: new Map(),
+  questions: new Map(),
+  attempts: new Map(),
+  retries: new Map(),
+  recentScenarios: [],
+}
 
 const RUN_LENGTH = 10
 const DIFFS = ['easy', 'medium', 'hard']
@@ -450,6 +467,179 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(404, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ success: false, data: null, error: { message: '知识条目不存在' } }))
     }
+    return
+  }
+
+  // === 公文格式与内容 · 多选专项（申论写作部分；与 functions/api/essay-document.ts 同形）===
+  if (pathname === '/api/essay/document/round' && req.method === 'GET') {
+    const exclude = essayDocumentState.recentScenarios.slice(0, 16)
+    const drafts = buildDocumentQuestions({ seed: crypto.randomUUID(), excludeScenarioIds: exclude })
+    const roundId = `docr_${crypto.randomUUID()}`
+    const createdAt = new Date().toISOString()
+    const questions = drafts.map((draft, index) => ({ id: `${roundId}-q${index + 1}`, ...draft }))
+    essayDocumentState.rounds.set(roundId, {
+      id: roundId,
+      total: questions.length,
+      correct: null,
+      submittedAt: null,
+      elapsedMs: 0,
+      createdAt,
+      questionIds: questions.map((question) => question.id),
+    })
+    for (const question of questions) essayDocumentState.questions.set(question.id, question)
+    essayDocumentState.recentScenarios = [
+      ...drafts.map((draft) => draft.scenarioId),
+      ...essayDocumentState.recentScenarios,
+    ].slice(0, 40)
+    sendJson(res, 200, { success: true, data: { roundId, questions }, error: null })
+    return
+  }
+
+  if (pathname.startsWith('/api/essay/document/rounds/') && pathname.endsWith('/submit') && req.method === 'POST') {
+    const roundId = decodeURIComponent(pathname.slice('/api/essay/document/rounds/'.length, -'/submit'.length))
+    const round = essayDocumentState.rounds.get(roundId)
+    if (!round) {
+      sendJson(res, 404, { success: false, data: null, error: { code: 'NOT_FOUND', message: '这一局不存在或已过期' } })
+      return
+    }
+    const body = JSON.parse(await readBody(req))
+    const questions = round.questionIds.map((id) => essayDocumentState.questions.get(id))
+    if (round.submittedAt) {
+      const marks = questions.map((question) => {
+        const attempt = essayDocumentState.attempts.get(question.id)
+        return {
+          questionId: question.id,
+          correct: Boolean(attempt?.correct),
+          answerKeys: question.answerKeys,
+          selectedKeys: attempt?.selectedKeys ?? [],
+          explanation: question.explanation,
+        }
+      })
+      sendJson(res, 200, { success: true, data: { roundId, correct: round.correct, total: round.total, marks }, error: null })
+      return
+    }
+    const issue = documentAnswerIssue(questions, body.answers)
+    if (issue) {
+      sendJson(res, 400, { success: false, data: null, error: { code: 'ANSWER_INCOMPLETE', message: issue } })
+      return
+    }
+    const result = gradeDocumentQuestions(questions, body.answers)
+    round.correct = result.correct
+    round.submittedAt = new Date().toISOString()
+    round.elapsedMs = body.elapsedMs ?? 0
+    for (const mark of result.marks) {
+      essayDocumentState.attempts.set(mark.questionId, {
+        selectedKeys: mark.selectedKeys,
+        correct: mark.correct,
+        mastered: false,
+        reviewStage: 0,
+        wrongCount: mark.correct ? 0 : 1,
+        nextReviewAt: mark.correct ? null : new Date(Date.now() + 600000).toISOString(),
+        lastReviewedAt: null,
+        createdAt: round.submittedAt,
+      })
+    }
+    sendJson(res, 200, { success: true, data: { roundId, ...result }, error: null })
+    return
+  }
+
+  if (pathname === '/api/essay/document/summary' && req.method === 'GET') {
+    const submitted = [...essayDocumentState.rounds.values()].filter((round) => round.submittedAt)
+    const answered = submitted.reduce((sum, round) => sum + round.total, 0)
+    const correct = submitted.reduce((sum, round) => sum + round.correct, 0)
+    const openMistakes = [...essayDocumentState.attempts.values()].filter(
+      (attempt) => !attempt.correct && !attempt.mastered,
+    ).length
+    sendJson(res, 200, {
+      success: true,
+      data: {
+        rounds: submitted.length,
+        correct,
+        answered,
+        accuracy: answered > 0 ? Math.round((correct / answered) * 100) : null,
+        openMistakes,
+        lastAt: submitted.map((round) => round.submittedAt).sort().pop() ?? null,
+      },
+      error: null,
+    })
+    return
+  }
+
+  if (pathname === '/api/essay/document/mistakes' && req.method === 'GET') {
+    const now = Date.now()
+    const dueOnly = (url.searchParams.get('due') ?? '') === '1'
+    const items = [...essayDocumentState.attempts.entries()]
+      .filter(([, attempt]) => !attempt.correct && !attempt.mastered)
+      .filter(([, attempt]) => !dueOnly || !attempt.nextReviewAt || Date.parse(attempt.nextReviewAt) <= now)
+      .map(([questionId, attempt]) => {
+        const question = essayDocumentState.questions.get(questionId)
+        return {
+          id: questionId,
+          docName: question.docName,
+          kind: question.kind,
+          stem: question.stem,
+          options: question.options,
+          answerKeys: question.answerKeys,
+          explanation: question.explanation,
+          selectedKeys: attempt.selectedKeys,
+          reviewStage: attempt.reviewStage,
+          wrongCount: attempt.wrongCount,
+          nextReviewAt: attempt.nextReviewAt,
+          lastReviewedAt: attempt.lastReviewedAt,
+        }
+      })
+    const open = [...essayDocumentState.attempts.values()].filter((attempt) => !attempt.correct && !attempt.mastered)
+    sendJson(res, 200, {
+      success: true,
+      data: {
+        items,
+        counts: {
+          open: open.length,
+          due: open.filter((attempt) => !attempt.nextReviewAt || Date.parse(attempt.nextReviewAt) <= now).length,
+        },
+      },
+      error: null,
+    })
+    return
+  }
+
+  if (pathname.startsWith('/api/essay/document/mistakes/') && pathname.endsWith('/retry') && req.method === 'POST') {
+    const questionId = decodeURIComponent(pathname.slice('/api/essay/document/mistakes/'.length, -'/retry'.length))
+    const body = JSON.parse(await readBody(req))
+    const previous = essayDocumentState.retries.get(body.idempotencyKey)
+    if (previous) {
+      sendJson(res, 200, { success: true, data: previous, error: null })
+      return
+    }
+    const attempt = essayDocumentState.attempts.get(questionId)
+    const question = essayDocumentState.questions.get(questionId)
+    if (!attempt || !question || attempt.correct) {
+      sendJson(res, 404, { success: false, data: null, error: { code: 'NOT_FOUND', message: '错题不存在' } })
+      return
+    }
+    const correct = isDocumentChoiceCorrect(question.answerKeys, body.keys ?? [])
+    const reviewStage = correct ? attempt.reviewStage + 1 : 0
+    const mastered = reviewStage >= DOCUMENT_MASTERY_STAGE
+    const savedAt = new Date().toISOString()
+    const nextReviewAt = mastered ? null : new Date(Date.now() + (correct ? 86400000 : 600000)).toISOString()
+    attempt.selectedKeys = body.keys ?? []
+    attempt.correct = correct ? attempt.correct : false
+    attempt.mastered = mastered
+    attempt.reviewStage = reviewStage
+    attempt.wrongCount += correct ? 0 : 1
+    attempt.nextReviewAt = nextReviewAt
+    attempt.lastReviewedAt = savedAt
+    const payload = {
+      correct,
+      answerKeys: question.answerKeys,
+      explanation: question.explanation,
+      mastered,
+      reviewStage,
+      nextReviewAt,
+      savedAt,
+    }
+    essayDocumentState.retries.set(body.idempotencyKey, payload)
+    sendJson(res, 200, { success: true, data: payload, error: null })
     return
   }
 

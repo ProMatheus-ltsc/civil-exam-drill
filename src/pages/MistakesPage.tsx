@@ -53,6 +53,144 @@ type RetryResult = {
 
 type Counts = { open: number; due: number };
 
+/** 公文多选错题（与行测错题同页展示，数据来自 /essay/document/mistakes） */
+type DocumentMistake = {
+  id: string;
+  docName: string;
+  kind: "format" | "content";
+  stem: string;
+  options: string[];
+  answerKeys: number[];
+  explanation: string;
+  reviewStage: number;
+  wrongCount: number;
+  nextReviewAt: string | null;
+};
+
+type DocumentRetryResult = {
+  correct: boolean;
+  answerKeys: number[];
+  explanation: string;
+  mastered: boolean;
+  reviewStage: number;
+  nextReviewAt: string | null;
+};
+
+const DOC_LETTERS = ["A", "B", "C", "D", "E"];
+
+function docLetters(keys: number[]) {
+  return keys
+    .slice()
+    .sort((a, b) => a - b)
+    .map((key) => DOC_LETTERS[key] ?? "?")
+    .join("、");
+}
+
+/** 公文多选错题卡：勾选 → 提交，全对才算对；连对两次出清 */
+function DocumentMistakeCard({
+  item,
+  onUpdated,
+}: {
+  item: DocumentMistake;
+  onUpdated: () => Promise<void>;
+}) {
+  const [picked, setPicked] = useState<number[]>([]);
+  const [result, setResult] = useState<DocumentRetryResult | null>(null);
+  const { busy, run } = useAsync();
+  const { showToast } = useToast();
+
+  const toggle = (key: number) =>
+    setPicked((current) =>
+      current.includes(key)
+        ? current.filter((item2) => item2 !== key)
+        : [...current, key].sort((a, b) => a - b),
+    );
+
+  const submit = () =>
+    run(async () => {
+      const next = await api<DocumentRetryResult>(
+        `/essay/document/mistakes/${item.id}/retry`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            keys: picked,
+            idempotencyKey: crypto.randomUUID(),
+          }),
+        },
+      );
+      setResult(next);
+      if (next.mastered) showToast("连续两次答对，已从错题本移除", "success");
+      else if (next.correct) showToast("答对 1 次，明天再复习一次即可出清", "success");
+      await onUpdated();
+    });
+
+  return (
+    <article className="mistake">
+      <strong>{item.stem.split("\n")[0]}</strong>
+      <p className="muted mistake-meta">
+        {item.docName} · {item.kind === "format" ? "考格式" : "考正文内容"} · 错误次数：
+        {item.wrongCount}
+        {item.reviewStage > 0
+          ? ` · 已答对 ${Math.min(item.reviewStage, 2)}/2 次`
+          : " · 尚未重做"}
+      </p>
+      <p className="muted mistake-meta">
+        <Clock3 size={13} /> {reviewHint(item)}
+      </p>
+      <div className="doc-quiz-options">
+        {item.options.map((option, index) => {
+          const isPicked = picked.includes(index);
+          const isAnswer = item.answerKeys.includes(index);
+          const showAnswer = result !== null;
+          return (
+            <button
+              key={option}
+              type="button"
+              disabled={busy || showAnswer}
+              aria-pressed={isPicked}
+              className={`doc-quiz-option ${isPicked ? "is-picked" : ""} ${
+                showAnswer && isAnswer ? "is-answer" : ""
+              }`}
+              onClick={() => toggle(index)}
+            >
+              <span className="doc-quiz-box" aria-hidden>
+                {isPicked ? "✓" : ""}
+              </span>
+              <span className="doc-quiz-option-key">{DOC_LETTERS[index]}</span>
+              <span className="doc-quiz-option-text">{option}</span>
+            </button>
+          );
+        })}
+      </div>
+      <div className="doc-quiz-nav">
+        <span className="muted">
+          {picked.length === 0 ? "至少选一项" : `已选 ${docLetters(picked)}`}
+        </span>
+        <button disabled={busy || picked.length === 0 || result !== null} onClick={submit}>
+          {busy ? "提交中…" : "提交重做"}
+        </button>
+      </div>
+      {result && (
+        <>
+          <p className="muted">
+            <strong>
+              {result.mastered
+                ? "连续答对两次，已掌握"
+                : result.correct
+                  ? "答对 1 次，还需再答对 1 次"
+                  : "仍需巩固"}
+            </strong>
+            <br />
+            正确答案：{docLetters(result.answerKeys)}
+          </p>
+          <pre className="doc-quiz-explanation">{result.explanation}</pre>
+        </>
+      )}
+    </article>
+  );
+}
+
+
 /** 模块所属轨道（资料速算 / 数字推理） */
 function trackTitleOf(topicId: string) {
   const track = topicById.get(topicId as Parameters<typeof topicById.get>[0])?.track;
@@ -60,7 +198,7 @@ function trackTitleOf(topicId: string) {
 }
 
 /** 距离下次复习的自然语言描述 */
-function reviewHint(item: Mistake) {
+function reviewHint(item: { nextReviewAt: string | null }) {
   if (!item.nextReviewAt) return "现在可复习";
   const diff = new Date(item.nextReviewAt).getTime() - Date.now();
   if (diff <= 0) return "已到复习时间";
@@ -202,6 +340,9 @@ function MistakeCard({
 export function MistakesPage() {
   const [items, setItems] = useState<Mistake[]>([]);
   const [counts, setCounts] = useState<Counts>({ open: 0, due: 0 });
+  const [docItems, setDocItems] = useState<DocumentMistake[]>([]);
+  const [docCounts, setDocCounts] = useState<Counts>({ open: 0, due: 0 });
+  const [docOpen, setDocOpen] = useState(true);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
   const inited = useRef(false);
   const { busy, run } = useAsync();
@@ -209,11 +350,18 @@ export function MistakesPage() {
   const dueOnly = searchParams.get("due") === "1";
   const load = () =>
     run(async () => {
-      const data = await api<{ items: Mistake[]; counts: Counts }>(
-        `/quiz/mistakes?limit=100${dueOnly ? "&due=1" : ""}`,
-      );
+      const query = `?limit=100${dueOnly ? "&due=1" : ""}`;
+      // 行测错题与公文多选错题并行拉取：两个来源、同一页展示
+      const [data, docData] = await Promise.all([
+        api<{ items: Mistake[]; counts: Counts }>(`/quiz/mistakes${query}`),
+        api<{ items: DocumentMistake[]; counts: Counts }>(
+          `/essay/document/mistakes${query}`,
+        ).catch(() => ({ items: [], counts: { open: 0, due: 0 } })),
+      ]);
       setItems(data.items);
       setCounts(data.counts);
+      setDocItems(docData.items);
+      setDocCounts(docData.counts);
       // 已展开的模块被清空后，把「下一个模块」展开，避免只剩一个折叠标题
       setExpandedIds((prev) => {
         if (!prev.size) return prev;
@@ -267,7 +415,10 @@ export function MistakesPage() {
       ),
     );
 
-  if (busy && !items.length) return <LoadingSpinner message="错题加载中…" />;
+  if (busy && !items.length && !docItems.length)
+    return <LoadingSpinner message="错题加载中…" />;
+  const totalOpen = counts.open + docCounts.open;
+  const totalDue = counts.due + docCounts.due;
   return (
     <section className="panel">
       <p className="eyebrow">错题复习</p>
@@ -277,20 +428,21 @@ export function MistakesPage() {
           className={!dueOnly ? "active" : ""}
           onClick={() => setDueOnly(false)}
         >
-          全部 {counts.open}
+          全部 {totalOpen}
         </button>
         <button
           className={dueOnly ? "active" : ""}
           onClick={() => setDueOnly(true)}
         >
-          今日待复习 {counts.due}
+          今日待复习 {totalDue}
         </button>
       </div>
-      {groups.length ? (
+      {groups.length || docItems.length ? (
         <>
           <div className="mistake-toolbar">
             <p className="muted hint-line">
-              <ListChecks size={14} /> 共 {items.length} 道错题，按「专项训练」的模块归类；
+              <ListChecks size={14} /> 共 {items.length + docItems.length} 道错题
+              {docItems.length ? "（含公文多选）" : ""}，按模块归类；
               连续重做正确 2 次才移出本页，只对 1 次会安排次日再复习。
               错因标签用于复盘，不改变出清规则。
             </p>
@@ -310,6 +462,29 @@ export function MistakesPage() {
             </div>
           </div>
           <Stack gap="1.5rem">
+            {docItems.length > 0 && (
+              <section className={`mistake-group ${docOpen ? "is-open" : ""}`}>
+                <button
+                  className="mistake-group-head"
+                  aria-expanded={docOpen}
+                  onClick={() => setDocOpen((current) => !current)}
+                >
+                  <span className="mistake-group-title">公文格式与内容</span>
+                  <span className="mistake-count">{docItems.length} 题</span>
+                  <span className="mistake-track">申论写作 · 多选</span>
+                  <span className="mistake-chevron">
+                    {docOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+                  </span>
+                </button>
+                {docOpen && (
+                  <Stack gap="1rem">
+                    {docItems.map((item) => (
+                      <DocumentMistakeCard item={item} key={item.id} onUpdated={load} />
+                    ))}
+                  </Stack>
+                )}
+              </section>
+            )}
             {groups.map(([topicId, list]) => {
               const trackTitle = trackTitleOf(topicId);
               const open = expandedIds.has(topicId);

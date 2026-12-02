@@ -22,6 +22,7 @@ import {
 import { LoadingSpinner } from "@shared/core/components/LoadingSpinner";
 import { useToast } from "@shared/core/hooks/useToast";
 import { api } from "../api/client";
+import { DocumentQuizPanel } from "../components/DocumentQuizPanel";
 import { essayQuizPassLine } from "../essay/rules";
 import { useAsync } from "../hooks/useAsync";
 
@@ -210,6 +211,7 @@ export function EssayTraining({ onDoc }: { onDoc: (docId: string) => void }) {
         <strong>客观题答对 ≥{essayQuizPassLine(5)} 题</strong>且客观题与自评的加权总分
         <strong>≥80% 即通关</strong>（≥90% 两星、满分三星），通关后才解锁下一关。
       </p>
+      <DocumentQuizPanel onDoc={onDoc} />
       <div className="essay-training-chips">
         <span>
           已完成 {payload.summary.cleared}/{payload.summary.total} 关
