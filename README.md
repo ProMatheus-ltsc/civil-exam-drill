@@ -18,6 +18,16 @@ src/generated/knowledge/    # 构建产物 index/entries/search-index.json（.gi
 functions/api/[[path]].ts   # API：知识列表/详情、速算、规范词卡片、错题等
 ```
 
+## 接口文档与数据模型
+
+| 文档 | 内容 |
+|---|---|
+| [docs/API.md](docs/API.md) | 34 个接口端点，按模块分组，含入参、是否需登录、主要响应字段 |
+| [docs/ER.md](docs/ER.md) | 19 张数据表的 ER 图（Mermaid）+ 字段清单 |
+
+数据落库为 Cloudflare D1（`civil-exam-drill-db`），表结构以 `migrations/*.sql` 为准。
+两份文档均由源码自动提取生成，与代码同步维护。
+
 ## 一、文档格式规范
 
 每个主题一个文件：`content/knowledge/<模块>/<英文slug>.md`。
